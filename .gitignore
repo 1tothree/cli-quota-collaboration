@@ -2,3 +2,6 @@
 Thumbs.db
 *.log
 prompt_*.md
+
+__pycache__/
+*.pyc
