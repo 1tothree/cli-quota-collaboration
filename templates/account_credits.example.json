@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "mode": "equalize",
+  "daily_grant": 100.0,
+  "last_grant_date": "YYYY-MM-DD",
+  "equalize_threshold": 10.0,
+  "min_balance_block": 5.0,
+  "accounts": {
+    "acc1": {
+      "balance": 100.0,
+      "spent_today": 0.0,
+      "last_spent_date": "YYYY-MM-DD"
+    },
+    "acc2": {
+      "balance": 100.0,
+      "spent_today": 0.0,
+      "last_spent_date": "YYYY-MM-DD"
+    },
+    "acc3": {
+      "balance": 100.0,
+      "spent_today": 0.0,
+      "last_spent_date": "YYYY-MM-DD"
+    }
+  },
+  "free_rr_index": 1
+}
