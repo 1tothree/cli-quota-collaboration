@@ -28,6 +28,9 @@ param(
     # Auto-retry once on stall (switch account; upgrade free model to deepseek-v4.1-flash)
     [bool]$RetryOnStall = $true,
 
+    # Fallback model when a deepseek model stalls and is retried
+    [string]$StallFallbackModel = "hy4flash-free",
+
     [switch]$Force,
 
     [ValidateSet("auto", "acc1", "acc2", "acc3")]
@@ -136,6 +139,85 @@ function Sync-AccountCredits {
     return $cfg
 }
 
+function Get-ActiveInflightLocks {
+    param(
+        [string]$LockDir,
+        [string[]]$TrackedAccs = @()
+    )
+    $counts = @{}
+    foreach ($a in $TrackedAccs) { $counts[$a] = 0 }
+    if (-not (Test-Path $LockDir)) { return $counts }
+    $now = Get-Date
+    foreach ($f in @(Get-ChildItem -Path $LockDir -Filter "*.lock" -File -ErrorAction SilentlyContinue)) {
+        $m = [regex]::Match($f.Name, '^(.+)_(\d+)\.lock$')
+        if (-not $m.Success) { continue }
+        $lockAcc = $m.Groups[1].Value
+        $lockPid = 0
+        [int]::TryParse($m.Groups[2].Value, [ref]$lockPid) | Out-Null
+        $stale = $false
+        if (($now - $f.CreationTime).TotalSeconds -gt 600) {
+            $stale = $true
+        } elseif ($lockPid -le 0) {
+            $stale = $true
+        } else {
+            try {
+                $p = Get-Process -Id $lockPid -ErrorAction Stop
+                if ($p.HasExited) { $stale = $true }
+            } catch {
+                $stale = $true
+            }
+        }
+        if ($stale) {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        if ($counts.ContainsKey($lockAcc)) { $counts[$lockAcc] = [int]$counts[$lockAcc] + 1 }
+    }
+    return $counts
+}
+
+function Get-TraceStartPrompt {
+    param([string]$Path)
+    try {
+        $sr = New-Object System.IO.StreamReader($Path, [System.Text.Encoding]::UTF8)
+        try {
+            $firstLine = $sr.ReadLine()
+        } finally {
+            $sr.Close()
+        }
+        if ([string]::IsNullOrWhiteSpace($firstLine)) { return "" }
+        $obj = $firstLine | ConvertFrom-Json
+        if ($obj.type -eq "trace_start" -and $obj.trace -and $obj.trace.prompt -ne $null) {
+            return [string]$obj.trace.prompt
+        }
+    } catch {}
+    return ""
+}
+
+function Select-MatchingTrace {
+    param(
+        [object[]]$Candidates,
+        [string]$PromptSig
+    )
+    if (-not $Candidates -or $Candidates.Count -eq 0) { return $null }
+    $sig30 = if ($PromptSig) { if ($PromptSig.Length -gt 30) { $PromptSig.Substring(0, 30) } else { $PromptSig } } else { "" }
+    if ($sig30) {
+        $matched = @()
+        foreach ($c in $Candidates) {
+            $tp = Get-TraceStartPrompt -Path $c.FullName
+            if ([string]::IsNullOrEmpty($tp)) { continue }
+            if ($tp.Contains($sig30)) { $matched += $c; continue }
+            $tpNorm = ($tp -replace '\s+', ' ').Trim()
+            if ($tpNorm.Contains($sig30)) { $matched += $c }
+        }
+        if ($matched.Count -gt 0) {
+            return @($matched | Sort-Object LastWriteTime -Descending)[0]
+        }
+    }
+    if ($Candidates.Count -eq 1) { return $Candidates[0] }
+    return $null
+}
+
 # 1. Validation
 if (-not (Test-Path $PromptFile)) { Write-Error "Prompt file not found: $PromptFile"; exit 1 }
 if (-not (Test-Path $WorkDir)) { Write-Error "Work directory not found: $WorkDir"; exit 1 }
@@ -157,6 +239,11 @@ if (-not $cbExe) {
 if (-not $cbExe) { $cbExe = Join-Path $env:LOCALAPPDATA "codebuddy\bin\codebuddy.exe" }
 if (-not (Test-Path $cbExe)) { Write-Error "CodeBuddy executable not found at $cbExe"; exit 1 }
 
+# Prompt signature for precise trace matching (newlines/excess whitespace collapsed, first 60 chars)
+$promptRaw = Get-Content -Raw -Encoding UTF8 $PromptFile
+$promptSig = ($promptRaw -replace '\s+', ' ').Trim()
+if ($promptSig.Length -gt 60) { $promptSig = $promptSig.Substring(0, 60) }
+
 # 2. Account Selection & Quota Check
 $availableAccounts = @("acc1")
 foreach ($a in "acc2", "acc3") {
@@ -165,6 +252,8 @@ foreach ($a in "acc2", "acc3") {
 
 $maxAttempts = if ($RetryOnStall) { 2 } else { 1 }
 $excludeAccs = @()
+$inflightLockDir = Join-Path (Split-Path -Parent $CreditsJson) "inflight_locks"
+$inflightLockFile = $null
 
 for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
 
@@ -179,25 +268,59 @@ if ($Account -ne "auto" -and $attempt -eq 1) {
         exit 1
     }
     $selectedAcc = $Account
-} elseif ($Model -like "deepseek*") {
-    if ($cfg.mode -eq "equalize") {
-        # 按 balance 降序（同分按 spent_today 升序）
-        $selectedAcc = @($poolAccounts | Sort-Object @{Expression={ [double]$cfg.accounts.$_.balance }; Descending=$true}, @{Expression={ [double]$cfg.accounts.$_.spent_today }; Descending=$false})[0]
-    } else {
-        # daily_even: 按 spent_today 升序（同分按 balance 降序），优先选余额 > min_balance_block 的
-        $candidates = $poolAccounts | Where-Object { [double]$cfg.accounts.$_.balance -gt [double]$cfg.min_balance_block }
-        if (-not $candidates) { $candidates = $poolAccounts }
-        $selectedAcc = @($candidates | Sort-Object @{Expression={ [double]$cfg.accounts.$_.spent_today }; Descending=$false}, @{Expression={ [double]$cfg.accounts.$_.balance }; Descending=$true})[0]
+} else {
+    $selMutex = New-Object System.Threading.Mutex($false, "Global\AgyDispatchCreditsMutex")
+    $hasSelMutex = $false
+    try {
+        $hasSelMutex = $selMutex.WaitOne(5000)
+        if (-not (Test-Path $inflightLockDir)) { New-Item -ItemType Directory -Path $inflightLockDir -Force | Out-Null }
+        $rawSel = [System.IO.File]::ReadAllText($CreditsJson, [System.Text.Encoding]::UTF8)
+        $cfg = $rawSel | ConvertFrom-Json
+        $lockCounts = Get-ActiveInflightLocks -LockDir $inflightLockDir -TrackedAccs $poolAccounts
+        $minLockCount = ($poolAccounts | ForEach-Object { [int]$lockCounts[$_] } | Measure-Object -Minimum).Minimum
+        $preferredAccs = @($poolAccounts | Where-Object { [int]$lockCounts[$_] -eq $minLockCount })
+        if (-not $preferredAccs -or $preferredAccs.Count -eq 0) { $preferredAccs = @($poolAccounts) }
+
+        if ($Model -like "deepseek*") {
+            if ($cfg.mode -eq "equalize") {
+                # 按 balance 降序（同分按 spent_today 升序）
+                $selectedAcc = @($preferredAccs | Sort-Object @{Expression={ [double]$cfg.accounts.$_.balance }; Descending=$true}, @{Expression={ [double]$cfg.accounts.$_.spent_today }; Descending=$false})[0]
+            } else {
+                # daily_even: 按 spent_today 升序（同分按 balance 降序），优先选余额 > min_balance_block 的
+                $candidates = $preferredAccs | Where-Object { [double]$cfg.accounts.$_.balance -gt [double]$cfg.min_balance_block }
+                if (-not $candidates) { $candidates = $preferredAccs }
+                $selectedAcc = @($candidates | Sort-Object @{Expression={ [double]$cfg.accounts.$_.spent_today }; Descending=$false}, @{Expression={ [double]$cfg.accounts.$_.balance }; Descending=$true})[0]
+            }
+        } elseif ($preferredAccs.Count -gt 1) {
+            # Free (non-deepseek) models: spread load across least-locked accounts round-robin
+            if (-not ($cfg.PSObject.Properties.Name -contains "free_rr_index")) {
+                $cfg | Add-Member -NotePropertyName free_rr_index -NotePropertyValue 0 -Force
+            }
+            $idx = [int]$cfg.free_rr_index
+            if ($idx -lt 0) { $idx = 0 }
+            $selectedAcc = $preferredAccs[$idx % $preferredAccs.Count]
+            $cfg.free_rr_index = ($idx + 1) % $preferredAccs.Count
+            $utf8NoBomSel = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($CreditsJson, ($cfg | ConvertTo-Json -Depth 10), $utf8NoBomSel)
+        } else {
+            $selectedAcc = $preferredAccs[0]
+        }
+    } finally {
+        if ($hasSelMutex) { $selMutex.ReleaseMutex() }
+        $selMutex.Dispose()
     }
-} elseif ($poolAccounts.Count -gt 1) {
-    # Free (non-deepseek) models: spread load across accounts round-robin
-    $cfg = Sync-AccountCredits -jsonPath $CreditsJson -availableAccs $poolAccounts -PickFreeAcc
-    if ($cfg.picked_free_acc) { $selectedAcc = [string]$cfg.picked_free_acc }
 }
+
+# Acquire inflight lock immediately after account selection
+if (-not (Test-Path $inflightLockDir)) { New-Item -ItemType Directory -Path $inflightLockDir -Force | Out-Null }
+$inflightLockFile = Join-Path $inflightLockDir ("{0}_{1}.lock" -f $selectedAcc, $PID)
+[System.IO.File]::WriteAllText($inflightLockFile, ("{0}`n{1}`n{2}" -f $PID, $selectedAcc, (Get-Date).ToString("o")), (New-Object System.Text.UTF8Encoding($false)))
 
 if ($Model -like "deepseek*") {
     $selBal = [double]$cfg.accounts.$selectedAcc.balance
     if ($selBal -le [double]$cfg.min_balance_block -and -not $Force) {
+        if ($inflightLockFile -and (Test-Path -LiteralPath $inflightLockFile)) { Remove-Item -LiteralPath $inflightLockFile -Force -ErrorAction SilentlyContinue }
+        $inflightLockFile = $null
         Write-Error "[dispatch_cb] BLOCKED: $selectedAcc balance=$selBal (<= $($cfg.min_balance_block))."
         exit 2
     }
@@ -338,9 +461,9 @@ try {
             $traceBytes = 0
             $traceAgeSec = -1
             if (Test-Path $traceDir) {
-                $latestTrace = Get-ChildItem -Path $traceDir -Filter "trace_*.jsonl" -Recurse -ErrorAction SilentlyContinue |
-                               Where-Object { $_.LastWriteTime -gt $startTime.AddSeconds(-5) } |
-                               Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                $traceCandidates = @(Get-ChildItem -Path $traceDir -Filter "trace_*.jsonl" -Recurse -ErrorAction SilentlyContinue |
+                               Where-Object { $_.LastWriteTime -gt $startTime.AddSeconds(-5) })
+                $latestTrace = Select-MatchingTrace -Candidates $traceCandidates -PromptSig $promptSig
                 if ($latestTrace) {
                     $traceBytes = $latestTrace.Length
                     $traceAgeSec = [int](($now - $latestTrace.LastWriteTime).TotalSeconds)
@@ -389,6 +512,10 @@ try {
     Write-Error "Execution failed: $_"
     $exitCode = 1
 } finally {
+    if ($inflightLockFile -and (Test-Path -LiteralPath $inflightLockFile)) {
+        Remove-Item -LiteralPath $inflightLockFile -Force -ErrorAction SilentlyContinue
+    }
+    $inflightLockFile = $null
     $durSec = [math]::Round(((Get-Date) - $startTime).TotalSeconds, 1)
     $ErrorActionPreference = $prevEap
 
@@ -468,9 +595,9 @@ try {
     } else {
         # Trace claim from new files
         if (Test-Path $traceDir) {
-            $newestTrace = Get-ChildItem -Path $traceDir -Filter "trace_*.jsonl" -Recurse |
-                           Where-Object { $_.FullName -notin $beforeTraces -and $_.LastWriteTime -gt $startTime.AddSeconds(-5) } |
-                           Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $newTraceCandidates = @(Get-ChildItem -Path $traceDir -Filter "trace_*.jsonl" -Recurse |
+                           Where-Object { $_.FullName -notin $beforeTraces -and $_.LastWriteTime -gt $startTime.AddSeconds(-5) })
+            $newestTrace = Select-MatchingTrace -Candidates $newTraceCandidates -PromptSig $promptSig
             if ($newestTrace) {
                 $promptSum = [int64]0; $cachedSum = [int64]0; $outSum = [int64]0
                 try {
@@ -604,6 +731,9 @@ if ($stalledOut -and $RetryOnStall -and $attempt -lt $maxAttempts) {
     if ($Model -like "*free*") {
         Write-Host "[RETRY_ON_STALL] free model stalled on $selectedAcc -> upgrading to deepseek-v4.1-flash"
         $Model = "deepseek-v4.1-flash"
+    } elseif ($Model -like "deepseek*" -and -not [string]::IsNullOrWhiteSpace($StallFallbackModel)) {
+        Write-Host "[RETRY_ON_STALL] deepseek stalled on $selectedAcc -> fallback to $StallFallbackModel"
+        $Model = $StallFallbackModel
     } else {
         Write-Host "[RETRY_ON_STALL] $Model stalled on $selectedAcc -> switching account"
     }

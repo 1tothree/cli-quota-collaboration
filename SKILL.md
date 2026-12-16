@@ -71,6 +71,8 @@ description: 主模型与本机免费/低成本编码 CLI 的四路效率优先�
 **调用规范：**
 - **Gemini CLI（L3 · 旁路只读专家）统一入口**：优先 `scripts/dispatch_gemini.ps1 -PromptFile prompt.md -WorkDir <项目根目录> [-Mode plan|auto_edit] [-TimeoutSec <秒>] -Project <项目名> -TaskType <任务类型>`——`account` 模式，自动注入运行时环境与所需网络/代理配置，内置 `finally` 保底记账；默认按模式收紧超时：`plan=60s`（只读审查/架构评估/开源分析）、`auto_edit=120s`（写改仅旁路异步补充，不占关键阻塞路径）；失败/超时自动将 `stderr` 末尾摘要写入台账 `notes`。**并发 ≤2、错峰 10~15 秒，防 5RPM 限流。**
 - **CodeBuddy CLI（L1/L2 · 三号均衡池）**：优先统一入口 `scripts/dispatch_cb.ps1 -PromptFile prompt.md -WorkDir <项目根目录> [-TimeoutSec 180] [-HeartbeatSec 60] [-StallTimeoutSec 90] [-RetryOnStall:$true] [-Account auto] [-Force] -Project <项目名> -TaskType <任务类型>`（写）或 `-Mode plan`（只读）——内置 0-Token 本地 `60s` 心跳、**`90s` 假死早杀并自动换号重派 1 次（免费池 `stalled` 直接升级 `deepseek-v4.1-flash`，早杀退出码 `125`）**、单号低至 `<=5` 拦截、`401` 早停（退出码 `401`）、`finally` 保底记账、免费模型硬归零、Trace 快照认领与 CSV 互斥锁。`deepseek-v4.1-flash` 走 `equalize`→`daily_even` 两阶段均衡，`hy4flash-free` 在 `-Account auto` 下自动跨 `acc1`/`acc2`/`acc3` 轮询打散并发。原生兜底：`codebuddy.exe -p --model deepseek-v4.1-flash --permission-mode acceptEdits --disallowedTools PowerShell DeferExecuteTool WebFetch --no-session-persistence --output-format json`。
+- **晚高峰（20:00~22:30）`stalled` 自动降级红线**：同一任务的 `deepseek-v4.1-flash` 出现一次 `stalled` 或卡死，严禁原地换号死磕 DeepSeek；应立即切到 `hy4flash-free`（0 积分免费池），或启用 `-RetryOnStall` 自动换号降级。晚高峰优先走免费池，不为单号额度反复重试。
+- **并发在途锁（`inflight_locks`）与 `trace_start` 提示词匹配**：`scripts/dispatch_cb.ps1` 内置 `inflight_locks` 在途锁，防止同号任务扎堆并发；并发派单前按 `trace_start` 的提示词特征精准匹配并认领对应 trace，避免重复派单与重复扣费；失败重派先核对在途锁与已有 trace。
 - **0-Token 自动体检**：`python scripts/audit_dispatch.py --days 5`（一键对账幽灵单、各池占比、真实失败率与今日真实水位）。
 - **长提示词防转义**：一律先写临时文件再管道传入（`Get-Content -Raw prompt.md | ...`），防 PowerShell 剥离双引号。
 - **跨目录防沙盒**：派单命令开头显式 `Set-Location "<目标目录>"`（Gemini 可辅 `--include-directories`）；受保护/分散路径（扩展目录、`Program Files`、`AppData`）先由主模型复制到统一工区，CLI 在工区内改完再由主模型写回。
@@ -96,6 +98,7 @@ description: 主模型与本机免费/低成本编码 CLI 的四路效率优先�
 ### 5.2 并发与单包熔断
 - 可拆为 ≥2 个独立子任务时优先并发，**并发优先 2~3 路 CodeBuddy 同时推进**，单批最多 **2~4 路**；每任务独立 `prompt_N.md`，统一 `--no-session-persistence --output-format json`，严禁共用临时文件。**异步派单后直接结束本轮等系统通知，禁止反复查任务状态。**
 - **单包熔断**：预估耗时 `>180s`、涉及 `≥3` 个独立文件/页面、或单次预计 `>15` 积分的任务，严禁打包成 1 路长尾大单；须按模块/页面强制拆为 **2~4 路**并发小单（单包目标 `60~150s`、`2~8` 积分）。
+- **单笔派单粒度红线**：单次写盘建议 **≤2 个文件**或预估输出 **≤15k tokens**；大体积多文件任务拆为多个 `20~70s` 小单并发执行，避免 `>180s` 长尾超时。
 - 多写任务必须划分**互不重叠的修改白名单**；同仓库并发写用 `-w <name>`（worktree）隔离，由主模型统一合并验收。
 - **免费池窄目录约束**：`hy4flash-free` 在目录扫描范围过大或跨多文件复杂改写时仍可能超时；派单给免费池时务必收窄 `-WorkDir`（配合 `-AddDir` 精准授权），多文件文档同步优先交 `deepseek-v4.1-flash`。
 

@@ -58,6 +58,7 @@ STATUS_TOKENS = {
     "ok": "ok", "success": "ok", "true": "ok", "yes": "ok", "done": "ok", "1": "ok",
     "error": "error", "false": "error", "no": "error", "fail": "error", "failed": "error",
     "timeout": "timeout", "time_out": "timeout", "timedout": "timeout",
+    "stalled": "stalled",
 }
 BAD_TASK_TYPES = {"cli_task", "script"}
 
@@ -244,6 +245,10 @@ class LedgerRow:
     misbilled: bool
     bad_naming: bool
     account: str = DEFAULT_ACC
+    timestamp_raw: str = ""
+    timestamp: datetime | None = None
+    in_tok: int = 0
+    out_tok: int = 0
 
 
 def pool_of(model: str) -> str:
@@ -349,10 +354,33 @@ def parse_row(fields: list[str]) -> LedgerRow | None:
 
     misbilled = pool == "free" and bool(re.search(r"est_credit", text, re.I)) and credit > 0
 
+    ts_re = r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?"
+    ts_m = re.search(ts_re, fields[0] if fields else "")
+    if not ts_m:
+        ts_m = re.search(ts_re, text)
+    timestamp_raw = ts_m.group(0) if ts_m else ""
+    timestamp = None
+    if ts_m:
+        try:
+            micro = int((ts_m.group(7) or "0")[:6].ljust(6, "0"))
+            timestamp = datetime(
+                int(ts_m.group(1)), int(ts_m.group(2)), int(ts_m.group(3)),
+                int(ts_m.group(4)), int(ts_m.group(5)), int(ts_m.group(6) or 0),
+                micro,
+            )
+        except ValueError:
+            timestamp = None
+
+    tok_m = re.search(r"in=(\d+).*?out=(\d+)", text, re.I)
+    in_tok = int(tok_m.group(1)) if tok_m else 0
+    out_tok = int(tok_m.group(2)) if tok_m else 0
+
     return LedgerRow(
         day=day, project=project, task_type=task_type, model=model, pool=pool,
         status=status, credit=credit, duration=duration,
         misbilled=misbilled, bad_naming=bad_naming, account=account,
+        timestamp_raw=timestamp_raw, timestamp=timestamp,
+        in_tok=in_tok, out_tok=out_tok,
     )
 
 
@@ -371,17 +399,70 @@ class LedgerStats:
     today_credit: float = 0.0
     today_rows: int = 0
     today_by_account: Counter = field(default_factory=Counter)
+    duplicate_suspects: list = field(default_factory=list)
 
     @property
     def fail_rate(self) -> float:
-        bad = self.statuses.get("error", 0) + self.statuses.get("timeout", 0)
+        bad = (
+            self.statuses.get("error", 0)
+            + self.statuses.get("timeout", 0)
+            + self.statuses.get("stalled", 0)
+        )
         return 100.0 * bad / self.window_rows if self.window_rows else 0.0
+
+
+def detect_duplicate_traces(candidates: list[dict]) -> list[dict]:
+    """按账号与时间排序，聚类相邻 ≤5s 且 in/out token 完全一致的疑似重复计费记录。"""
+    by_account: dict[str, list[dict]] = {}
+    for item in candidates:
+        by_account.setdefault(item["account"], []).append(item)
+
+    def make_group(account: str, cluster: list[dict]) -> dict:
+        first, last = cluster[0], cluster[-1]
+        return {
+            "account": account,
+            "time": first["timestamp"].strftime("%Y-%m-%d %H:%M:%S"),
+            "rows": len(cluster),
+            "span_s": round(
+                (last["timestamp"] - first["timestamp"]).total_seconds(), 1
+            ),
+            "in_tok": first["in_tok"],
+            "out_tok": first["out_tok"],
+            "credit_each": round(first["credit"], 2),
+            "credit_total": round(sum(x["credit"] for x in cluster), 2),
+            "projects": [
+                f"{x['project'] or '(空)'}/{x['task_type'] or '(空)'}"
+                for x in cluster
+            ],
+        }
+
+    groups: list[dict] = []
+    for account, items in sorted(by_account.items()):
+        items.sort(key=lambda x: x["timestamp"])
+        cluster: list[dict] = []
+        for item in items:
+            if (
+                cluster
+                and item["in_tok"] == cluster[-1]["in_tok"]
+                and item["out_tok"] == cluster[-1]["out_tok"]
+                and (item["timestamp"] - cluster[-1]["timestamp"]).total_seconds() <= 5
+            ):
+                cluster.append(item)
+            else:
+                if len(cluster) >= 2:
+                    groups.append(make_group(account, cluster))
+                cluster = [item]
+        if len(cluster) >= 2:
+            groups.append(make_group(account, cluster))
+    groups.sort(key=lambda g: g["time"])
+    return groups
 
 
 def read_ledger(csv_path: Path, cutoff: date | None, today: date) -> LedgerStats:
     st = LedgerStats()
     if not csv_path.exists():
         return st
+    dup_candidates: list[dict] = []
     with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
         for raw in csv.reader(fh):
             if not raw or not any((c or "").strip() for c in raw):
@@ -420,8 +501,24 @@ def read_ledger(csv_path: Path, cutoff: date | None, today: date) -> LedgerStats
                 st.misbilled.append((label, row.project, row.task_type, row.model, row.credit))
             if row.bad_naming:
                 st.bad_naming.append((label, row.project, row.task_type, row.model))
+            if (
+                row.timestamp is not None
+                and row.in_tok > 0
+                and row.out_tok > 0
+                and row.credit > 0
+            ):
+                dup_candidates.append({
+                    "account": row.account,
+                    "timestamp": row.timestamp,
+                    "in_tok": row.in_tok,
+                    "out_tok": row.out_tok,
+                    "credit": row.credit,
+                    "project": row.project,
+                    "task_type": row.task_type,
+                })
     st.long_tail.sort(key=lambda x: x[0], reverse=True)
     st.big_orders.sort(key=lambda x: x[0], reverse=True)
+    st.duplicate_suspects = detect_duplicate_traces(dup_candidates)
     return st
 
 
@@ -700,6 +797,10 @@ def build_report(
                     for x in ledger.bad_naming[:20]
                 ],
             },
+            "duplicate_trace_suspects": {
+                "count": sum(g["rows"] for g in ledger.duplicate_suspects),
+                "items": ledger.duplicate_suspects[:20],
+            },
             "today_water": {
                 "ledger_deepseek_credit": round(ledger.today_credit, 2),
                 "ghost_invisible_credit": round(traces.today_ghost_credits, 2),
@@ -734,10 +835,11 @@ def render_md(r: dict) -> str:
         f"{k} {led['pools'].get(k, 0)}" for k in ("deepseek", "free", "gemini", "other")
     ))
     a(f"- 状态分布：" + " / ".join(
-        f"{k} {led['statuses'].get(k, 0)}" for k in ("ok", "error", "timeout", "other")
+        f"{k} {led['statuses'].get(k, 0)}"
+        for k in ("ok", "error", "timeout", "stalled", "other")
     ))
     a(f"- 真实失败率（台账）：**{led['real_fail_rate_pct']:.2f}%**"
-      f"（error+timeout / 窗口内笔数）")
+      f"（error+timeout+stalled / 窗口内笔数）")
     a(f"- DeepSeek 记账积分合计：**{led['deepseek_credit_total']:.2f}**")
     if led["today_by_account"]:
         a("- 今日台账 DeepSeek（分账号）：" + " / ".join(
@@ -786,6 +888,13 @@ def render_md(r: dict) -> str:
     a(f"- 不规范命名：**{bn['count']}** 笔" + ("；"
       + "；".join(f"{x['date']} {x['project'] or '(空)'}/{x['task_type'] or '(空)'}"
                  for x in bn["items"][:5]) if bn["items"] else ""))
+    dup = h["duplicate_trace_suspects"]
+    a(f"- 疑似重复 Trace 计费：**{dup['count']}** 笔" + ("；"
+      + "；".join(
+          f"{g['time']} {g['account']} ×{g['rows']} "
+          f"in={g['in_tok']}/out={g['out_tok']} {g['credit_total']:.2f}"
+          for g in dup["items"][:3]
+      ) if dup["items"] else ""))
     a("")
     acc_parts = [f"{acc}: {credit:.2f}/{POOL_CAP:.0f}"
                  for acc, credit in tw["by_account"].items()]

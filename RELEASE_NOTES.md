@@ -1,3 +1,20 @@
+# v4.0.1 — 晚高峰降级、并发去重与派单粒度红线（2026-12-16）
+
+## 中文说明
+
+v4.0.1 在 v4.0.0 四路集群之上补齐三条协同新规则，并增强派单体检：
+
+- **晚高峰 `stalled` 自动降级**：20:00~22:30 期间 `deepseek-v4.1-flash` 卡死一次即切 `hy4flash-free` 免费池，或启用 `-RetryOnStall` 自动换号降级，不为单号额度反复重试。
+- **并发在途锁与 Trace 精准匹配**：`dispatch_cb.ps1` 以 `inflight_locks` 防止同号任务扎堆，按 `trace_start` 提示词特征认领对应 trace，避免并发重复派单与重复扣费。
+- **单笔派单粒度红线**：单次写盘建议 ≤2 个文件或预估输出 ≤15k tokens，大体积任务拆小单并发，规避长尾超时。
+- **体检增强**：`audit_dispatch.py` 增加真实失败率与疑似重复计费 Trace 的聚类核对，便于对账幽灵单与并发重复扣费。
+
+## English
+
+v4.0.1 adds three collaboration rules on top of v4.0.0 — evening-peak `stalled` downgrade, in-flight locks with `trace_start` matching to prevent duplicate billing, and a per-dispatch granularity cap (≤2 files / ≤15k tokens) — plus stronger real-failure-rate and duplicate-charge checks in `audit_dispatch.py`.
+
+---
+
 # v4.0.0 — 四路效率优先集群与防假死升级
 
 ## 中文说明
